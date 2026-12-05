@@ -1,0 +1,135 @@
+# 放进 fork 的 dsh-Go：.github/workflows/ios-signed.yml
+# 出**已签名**的开发版 ipa，Windows 上用 Sideloadly 直接装（不用再签）。
+#
+# 前提（都是你自己账号里的事）：
+#   1. bundle id 已经是 io.github.xzh1218.dshgo（补丁 rename-to-xzh1218.patch，14 个文件）
+#   2. 后台建 App Group：group.io.github.xzh1218.dshgo，主 App 和 ShareExtension 两个 App ID 都勾上
+#   3. 建一把 App Store Connect API Key（Users and Access → Integrations → App Store Connect API）
+#      → 下载 AuthKey_XXXX.p8，记下 Key ID 和 Issuer ID
+#
+# secrets 要放 6 个：
+#   IOS_TEAM_ID         10 位 Team ID
+#   IOS_P12_BASE64      导出的 .p12，base64 后一行：base64 -w0 cert.p12
+#   IOS_P12_PASSWORD    p12 的口令
+#   ASC_KEY_ID          API Key 的 Key ID（10 位）
+#   ASC_ISSUER_ID       Issuer ID（UUID 形状）
+#   ASC_KEY_P8_BASE64   AuthKey_XXXX.p8 的 base64
+
+name: iOS signed IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      FLUTTER_VERSION: 3.47.7
+      FLUTTER_SHA256: dd9da574c3168460550117eb0e8dd0313ae934fabf64a82a6d557fff5fd1422e
+      DSH_IOS_ENGINE_WORK: ${{ github.workspace }}/../engine-work
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 装 Flutter
+        run: |
+          a="flutter_macos_arm64_${FLUTTER_VERSION}-stable.zip"
+          curl -fsSL -o "$RUNNER_TEMP/$a" \
+            "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/$a"
+          echo "$FLUTTER_SHA256  $RUNNER_TEMP/$a" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/$a" -x 'flutter/bin/cache/artifacts/engine/android-*/*' -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: 装 iSH 依赖
+        run: |
+          brew install llvm lld meson ninja
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+
+      - name: 依赖
+        run: |
+          flutter --version
+          python3 app/tool/l10n_merge.py --no-gen
+          cd app && flutter pub get --enforce-lockfile && flutter gen-l10n
+
+      - name: 本机引擎
+        run: bash tooling/ios/prepare-engine.sh
+
+      - name: 导入证书
+        env:
+          P12: ${{ secrets.IOS_P12_BASE64 }}
+          P12_PW: ${{ secrets.IOS_P12_PASSWORD }}
+        run: |
+          KC=build.keychain
+          security create-keychain -p ci-pass $KC
+          security set-keychain-settings -lut 3600 $KC
+          security unlock-keychain -p ci-pass $KC
+          security default-keychain -s $KC
+          echo "$P12" | base64 -d > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k $KC -P "$P12_PW" \
+            -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k ci-pass $KC
+          security find-identity -v -p codesigning $KC
+
+      - name: 先编出未签名的产物
+        working-directory: app
+        run: flutter build ios --release --no-codesign
+
+      - name: archive（自动签名，Xcode 自己建 profile）
+        working-directory: app
+        env:
+          TEAM: ${{ secrets.IOS_TEAM_ID }}
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+          KEY_P8: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: |
+          echo "$KEY_P8" | base64 -d > "$RUNNER_TEMP/AuthKey.p8"
+          xcodebuild -workspace ios/Runner.xcworkspace \
+            -scheme Runner -configuration Release -sdk iphoneos \
+            -archivePath "$PWD/build/Runner.xcarchive" \
+            DEVELOPMENT_TEAM="$TEAM" \
+            CODE_SIGN_STYLE=Automatic \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER" \
+            archive
+
+      - name: export 成 ipa
+        working-directory: app
+        env:
+          TEAM: ${{ secrets.IOS_TEAM_ID }}
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>development</string>
+            <key>teamID</key><string>$TEAM</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>stripSwiftSymbols</key><true/>
+            <key>compileBitcode</key><false/>
+            <key>destination</key><string>export</string>
+          </dict></plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath "$PWD/build/Runner.xcarchive" \
+            -exportPath "$PWD/build/ipas" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER"
+          ls -lh build/ipas
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dshgo-ios-signed
+          path: app/build/ipas/*.ipa
+          if-no-files-found: error
